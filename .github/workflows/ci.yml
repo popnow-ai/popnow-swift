@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2
+        with:
+          swift-version: '6.0'
+
+      - name: Verify Package manifest JSON
+        run: swift package dump-package > /dev/null
+
+      - name: Build and test on Linux
+        run: |
+          swift build
+          swift test
+
+  test-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Package manifest JSON
+        run: swift package dump-package > /dev/null
+
+      - name: Build and test on macOS
+        run: |
+          swift build
+          swift test
