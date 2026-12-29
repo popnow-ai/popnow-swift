@@ -11,15 +11,14 @@ permissions:
 jobs:
   test-linux:
     runs-on: ubuntu-24.04
+    # Keep Swift 6.0 coverage without installing a toolchain at runtime.
+    container:
+      image: swift:6.0.3-noble@sha256:2534616661192dcd95b129fa6f6a2b776ec1b3f38e31ef758f20f5b986d4f222
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2.4.0
-        with:
-          swift-version: '6.0'
 
       - name: Verify Package manifest JSON
         run: swift package dump-package > /dev/null
@@ -30,7 +29,7 @@ jobs:
           swift test
 
   test-macos:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
