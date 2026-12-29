@@ -6,10 +6,15 @@ import FoundationNetworking
 /// Injectable async HTTP transport closure for ``PopNowClient``.
 public typealias PopNowHTTPTransport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
-private final class SessionBox: @unchecked Sendable {
-    let session: URLSession
-    init(session: URLSession) {
-        self.session = session
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 
@@ -54,11 +59,19 @@ private struct ErrorBody: Decodable {
 }
 
 /// Zero-dependency Swift async/await client for the PopNow API (`https://api.popnow.ai`).
-public struct PopNowClient: Sendable {
+public struct PopNowClient: Sendable, CustomStringConvertible, CustomReflectable {
     private let apiKey: String
     private let baseURL: String
     private let transport: PopNowHTTPTransport
     private let requestTimeout: TimeInterval
+
+    /// Safe for logging without displaying the API key or custom transport.
+    public var description: String { "PopNowClient(timeout: \(requestTimeout))" }
+
+    /// Keep credentials out of diagnostic dumps.
+    public var customMirror: Mirror {
+        Mirror(self, children: ["requestTimeout": requestTimeout])
+    }
 
     /// Creates a new ``PopNowClient``.
     ///
@@ -79,12 +92,26 @@ public struct PopNowClient: Sendable {
         guard !trimmedKey.isEmpty else {
             throw PopNowError.invalidConfiguration("apiKey must not be empty")
         }
+        guard trimmedKey.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw PopNowError.invalidConfiguration("Invalid characters in apiKey")
+        }
+        guard timeout.isFinite, timeout > 0 else {
+            throw PopNowError.invalidConfiguration("timeout must be positive and finite")
+        }
         var trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmedBase.hasSuffix("/") {
             trimmedBase.removeLast()
         }
-        guard URL(string: trimmedBase) != nil else {
+        guard let parts = URLComponents(string: trimmedBase),
+              let scheme = parts.scheme?.lowercased(),
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil, parts.url != nil else {
             throw PopNowError.invalidConfiguration("baseURL is not a valid URL")
+        }
+        let local = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
+        guard scheme == "https" || (scheme == "http" && local) else {
+            throw PopNowError.invalidConfiguration("Use HTTPS except for local loopback testing")
         }
 
         self.apiKey = trimmedKey
@@ -94,24 +121,8 @@ public struct PopNowClient: Sendable {
         if let transport {
             self.transport = transport
         } else {
-            let box = SessionBox(session: session)
             self.transport = { request in
-                try await withCheckedThrowingContinuation { continuation in
-                    let task = box.session.dataTask(with: request) { data, response, error in
-                        if let error {
-                            continuation.resume(throwing: error)
-                            return
-                        }
-                        guard let response else {
-                            continuation.resume(
-                                throwing: PopNowError.invalidResponse("Missing URLResponse")
-                            )
-                            return
-                        }
-                        continuation.resume(returning: (data ?? Data(), response))
-                    }
-                    task.resume()
-                }
+                try await session.data(for: request, delegate: NoRedirectDelegate())
             }
         }
     }
@@ -217,18 +228,19 @@ public struct PopNowClient: Sendable {
         timeout: TimeInterval = 600.0
     ) async throws -> TaskRecord {
         let deadline = Date().addingTimeInterval(timeout)
-        while true {
+        var lastState = TaskState.unknown
+        while deadline.timeIntervalSinceNow > 0 {
             let record = try await getTask(taskId)
             if record.state.isTerminal {
                 return record
             }
+            lastState = record.state
             let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 {
-                throw PopNowError.timeout(taskId: taskId, lastState: record.state)
-            }
+            if remaining <= 0 { break }
             let delay = min(max(pollInterval, 0.001), remaining)
             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
+        throw PopNowError.timeout(taskId: redact(taskId), lastState: lastState)
     }
 
     /// Lists jobs via `GET /api/v1/jobs`.
@@ -341,13 +353,17 @@ public struct PopNowClient: Sendable {
         return data
     }
 
+    private func redact(_ text: String) -> String {
+        text.replacingOccurrences(of: apiKey, with: "[REDACTED]")
+    }
+
     private func validateEnvelope(code: Int?, msg: String?, requestId: String?) throws {
         if let code, code != 200 {
             throw PopNowError.apiError(
-                message: msg ?? "PopNow API error",
+                message: redact(msg ?? "PopNow API error"),
                 statusCode: nil,
                 code: code,
-                requestId: requestId
+                requestId: requestId.map(redact)
             )
         }
     }
@@ -382,27 +398,39 @@ public struct PopNowClient: Sendable {
             request.httpBody = try JSONEncoder().encode(body)
         }
 
-        let (data, response) = try await transport(request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await transport(request)
+        } catch let error as URLError {
+            // A failing URL or nested error may carry sensitive request details.
+            throw URLError(error.code)
+        } catch {
+            if error.localizedDescription.contains(apiKey) || String(reflecting: error).contains(apiKey) {
+                throw PopNowError.invalidResponse("PopNow request failed")
+            }
+            throw error
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw PopNowError.invalidResponse("Non-HTTP response received")
         }
 
-        if httpResponse.statusCode >= 400 {
+        if !(200..<300).contains(httpResponse.statusCode) {
             if let parsed = try? JSONDecoder().decode(ErrorBody.self, from: data) {
                 let message = parsed.error?.message
                     ?? parsed.msg
                     ?? parsed.message
                     ?? "HTTP \(httpResponse.statusCode)"
                 throw PopNowError.apiError(
-                    message: message,
+                    message: redact(message),
                     statusCode: httpResponse.statusCode,
                     code: parsed.code,
-                    requestId: parsed.requestId
+                    requestId: parsed.requestId.map(redact)
                 )
             }
             let text = String(data: data, encoding: .utf8) ?? "HTTP \(httpResponse.statusCode)"
             throw PopNowError.apiError(
-                message: text,
+                message: redact(text),
                 statusCode: httpResponse.statusCode,
                 code: nil,
                 requestId: nil

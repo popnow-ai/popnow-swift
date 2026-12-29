@@ -17,3 +17,4 @@ Security fixes are released for the latest minor version of `popnow-swift`.
 
 - Do not embed `POPNOW_API_KEY` in distributed iOS, macOS, tvOS, or watchOS app binaries; route client requests through your own backend service.
 - Do not log `Authorization` headers or short-lived asset download URLs.
+- Use HTTPS except for local loopback tests. Keep credentials, queries and fragments out of the base URL. The default transport refuses redirects.

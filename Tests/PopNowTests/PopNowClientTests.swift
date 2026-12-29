@@ -9,6 +9,12 @@ private final class AtomicCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0
 
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
     func increment() -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -30,6 +36,131 @@ final class PopNowClientTests: XCTestCase {
     func testRejectsEmptyAPIKey() {
         XCTAssertThrowsError(try PopNowClient(apiKey: "   ")) { error in
             XCTAssertEqual(error as? PopNowError, .invalidConfiguration("apiKey must not be empty"))
+        }
+    }
+
+    func testBaseURLAndKeyValidationDoesNotEchoCredentials() throws {
+        let key = "fixture-invalid-key"
+        for url in [
+            "/relative", "http://example.test", "http://127.example.test",
+            "https://user:\(key)@example.test", "https://example.test?q=\(key)",
+            "https://example.test/#\(key)",
+        ] {
+            XCTAssertThrowsError(try PopNowClient(apiKey: key, baseURL: url)) { error in
+                XCTAssertFalse(error.localizedDescription.contains(key))
+            }
+        }
+        XCTAssertThrowsError(try PopNowClient(apiKey: "\(key)\r\ninvalid"))
+        XCTAssertThrowsError(try PopNowClient(apiKey: key, timeout: .infinity))
+        XCTAssertThrowsError(try PopNowClient(apiKey: key, timeout: 0))
+        let client = try PopNowClient(apiKey: key, baseURL: "http://[::1]:9000")
+        var output = ""
+        dump(client, to: &output)
+        XCTAssertFalse(output.contains(key))
+        XCTAssertFalse(String(reflecting: client).contains(key))
+    }
+
+    func testNormalizedProxyPathAndRequestHeaders() async throws {
+        let client = try PopNowClient(
+            apiKey: "  fixture-header  ", baseURL: " https://example.test/proxy/// ", timeout: 7.5
+        ) { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-header")
+            XCTAssertEqual(request.timeoutInterval, 7.5)
+            XCTAssertEqual(request.url?.path, "/proxy/api/v1/models")
+            XCTAssertFalse(request.url!.absoluteString.contains("fixture-header"))
+            let parts = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+            XCTAssertEqual(parts?.queryItems, [URLQueryItem(name: "provider", value: "A & B")])
+            return (Data(#"{"code":200,"data":[]}"#.utf8), self.makeResponse(url: request.url!))
+        }
+        let models = try await client.listModels(provider: "A & B")
+        XCTAssertTrue(models.isEmpty)
+    }
+
+    func testHTTPAndBusinessErrorsRedactMessagesAndTraceIDs() async throws {
+        let key = "fixture-echo"
+        for status in [401, 200] {
+            let client = try PopNowClient(apiKey: key) { request in
+                let message = "Bearer \(key) rejected \(key)"
+                let payload: [String: Any] = [
+                    "msg": message, "error": ["message": message],
+                    "code": 401, "request_id": "req-\(key)",
+                ]
+                return (
+                    try JSONSerialization.data(withJSONObject: payload),
+                    self.makeResponse(url: request.url!, statusCode: status)
+                )
+            }
+            do {
+                _ = try await client.getUsage()
+                XCTFail("Expected rejection")
+            } catch let error as PopNowError {
+                guard case let .apiError(message, http, code, trace) = error else {
+                    return XCTFail("Expected API error")
+                }
+                XCTAssertEqual(code, 401)
+                XCTAssertEqual(http, status == 200 ? nil : 401)
+                XCTAssertTrue(message.contains("rejected"))
+                XCTAssertTrue(trace?.hasPrefix("req-") == true)
+                XCTAssertFalse(error.localizedDescription.contains(key))
+                XCTAssertFalse(String(reflecting: error).contains(key))
+            }
+        }
+    }
+
+    func testGatewayFailureDoesNotReplayTaskCreation() async throws {
+        let attempts = AtomicCounter()
+        let client = try PopNowClient(apiKey: "fixture-plain") { request in
+            _ = attempts.increment()
+            let body = request.value(forHTTPHeaderField: "Authorization")!
+            return (Data(body.utf8), self.makeResponse(url: request.url!, statusCode: 503))
+        }
+        do {
+            _ = try await client.createTask(model: "test", input: [:])
+            XCTFail("Expected a gateway error")
+        } catch let error as PopNowError {
+            XCTAssertFalse(error.localizedDescription.contains("fixture-plain"))
+            XCTAssertTrue(error.localizedDescription.contains("http=503"))
+        }
+        XCTAssertEqual(attempts.count, 1)
+    }
+
+    func testRedirectIsNeverDecodedAsASuccess() async throws {
+        let client = try PopNowClient(apiKey: "fixture-redirect") { request in
+            let body = Data(#"{"code":200,"data":[]}"#.utf8)
+            return (body, self.makeResponse(url: request.url!, statusCode: 307))
+        }
+        do {
+            _ = try await client.listModels()
+            XCTFail("Expected a redirect error")
+        } catch let error as PopNowError {
+            XCTAssertTrue(error.localizedDescription.contains("http=307"))
+        }
+    }
+
+    func testTransportTimeoutKeepsItsCodeWithoutSensitiveDetails() async throws {
+        let client = try PopNowClient(apiKey: "fixture-timeout") { request in
+            let auth = request.value(forHTTPHeaderField: "Authorization")!
+            throw URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: auth])
+        }
+        do {
+            _ = try await client.getUsage()
+            XCTFail("Expected a transport timeout")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+            XCTAssertFalse(error.localizedDescription.contains("fixture-timeout"))
+        }
+    }
+
+    func testExpiredPollingBudgetDoesNotStartARequest() async throws {
+        let client = try PopNowClient(apiKey: "fixture-poll") { _ in
+            XCTFail("Unexpected poll")
+            throw URLError(.cancelled)
+        }
+        do {
+            _ = try await client.waitForTask("task", timeout: 0)
+            XCTFail("Expected local deadline")
+        } catch let error as PopNowError {
+            XCTAssertEqual(error, .timeout(taskId: "task", lastState: .unknown))
         }
     }
 
